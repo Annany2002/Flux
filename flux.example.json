@@ -1,0 +1,12 @@
+{
+  "data_dir": "./data",
+  "segment_bytes": 134217728,
+  "index_every": 64,
+  "sync_interval": "10ms",
+  "retention_age": "168h",
+  "retention_bytes": 1073741824,
+  "max_connections": 1024,
+  "topics": [
+    {"id": 1, "name": "events", "partitions": 3}
+  ]
+}
