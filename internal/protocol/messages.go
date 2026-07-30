@@ -1,0 +1,190 @@
+package protocol
+
+import (
+	"encoding/binary"
+	"errors"
+	"fmt"
+)
+
+// Start selects the initial offset for a consumer with no committed position.
+type Start uint8
+
+const (
+	Earliest Start = iota
+	Latest
+)
+
+// Record is one partition-log entry delivered to a consumer.
+type Record struct {
+	Offset uint64
+	Data   []byte
+}
+
+// PublishPayload encodes the partition and message bytes for a PUBLISH frame.
+func PublishPayload(partition uint16, data []byte) []byte {
+	p := make([]byte, 6+len(data))
+	binary.BigEndian.PutUint16(p, partition)
+	binary.BigEndian.PutUint32(p[2:6], uint32(len(data)))
+	copy(p[6:], data)
+	return p
+}
+
+// DecodePublish validates and decodes a PUBLISH payload.
+func DecodePublish(p []byte) (uint16, []byte, error) {
+	if len(p) < 6 {
+		return 0, nil, errors.New("publish payload is too short")
+	}
+	n := binary.BigEndian.Uint32(p[2:6])
+	if int(n) != len(p)-6 {
+		return 0, nil, errors.New("publish payload length mismatch")
+	}
+	return binary.BigEndian.Uint16(p[:2]), p[6:], nil
+}
+
+// OffsetPayload encodes an offset response payload.
+func OffsetPayload(offset uint64) []byte {
+	p := make([]byte, 8)
+	binary.BigEndian.PutUint64(p, offset)
+	return p
+}
+
+// DecodeOffset validates and decodes an offset response payload.
+func DecodeOffset(p []byte) (uint64, error) {
+	if len(p) != 8 {
+		return 0, errors.New("offset payload length mismatch")
+	}
+	return binary.BigEndian.Uint64(p), nil
+}
+
+// SubscribePayload encodes a named consumer and its initial-position preference.
+func SubscribePayload(partition uint16, consumer string, start Start) ([]byte, error) {
+	if err := validConsumer(consumer); err != nil {
+		return nil, err
+	}
+	p := consumerPrefix(partition, consumer, 1)
+	p[len(p)-1] = byte(start)
+	return p, nil
+}
+
+// DecodeSubscribe validates and decodes a SUBSCRIBE payload.
+func DecodeSubscribe(p []byte) (uint16, string, Start, error) {
+	partition, consumer, tail, err := decodeConsumerPrefix(p)
+	if err != nil || len(tail) != 1 {
+		return 0, "", 0, errors.New("invalid subscribe payload")
+	}
+	start := Start(tail[0])
+	if start != Earliest && start != Latest {
+		return 0, "", 0, errors.New("invalid start position")
+	}
+	return partition, consumer, start, nil
+}
+
+// FetchPayload encodes a bounded pull request for a durable consumer.
+func FetchPayload(partition uint16, consumer string, maxRecords uint16, maxBytes uint32) ([]byte, error) {
+	if err := validConsumer(consumer); err != nil {
+		return nil, err
+	}
+	p := consumerPrefix(partition, consumer, 6)
+	binary.BigEndian.PutUint16(p[len(p)-6:len(p)-4], maxRecords)
+	binary.BigEndian.PutUint32(p[len(p)-4:], maxBytes)
+	return p, nil
+}
+
+// DecodeFetch validates and decodes a FETCH payload.
+func DecodeFetch(p []byte) (uint16, string, uint16, uint32, error) {
+	partition, consumer, tail, err := decodeConsumerPrefix(p)
+	if err != nil || len(tail) != 6 {
+		return 0, "", 0, 0, errors.New("invalid fetch payload")
+	}
+	return partition, consumer, binary.BigEndian.Uint16(tail[:2]), binary.BigEndian.Uint32(tail[2:]), nil
+}
+
+// AckPayload encodes a contiguous durable-consumer acknowledgement.
+func AckPayload(partition uint16, consumer string, offset uint64) ([]byte, error) {
+	if err := validConsumer(consumer); err != nil {
+		return nil, err
+	}
+	p := consumerPrefix(partition, consumer, 8)
+	binary.BigEndian.PutUint64(p[len(p)-8:], offset)
+	return p, nil
+}
+
+// DecodeAck validates and decodes an ACK payload.
+func DecodeAck(p []byte) (uint16, string, uint64, error) {
+	partition, consumer, tail, err := decodeConsumerPrefix(p)
+	if err != nil || len(tail) != 8 {
+		return 0, "", 0, errors.New("invalid acknowledgement payload")
+	}
+	return partition, consumer, binary.BigEndian.Uint64(tail), nil
+}
+
+// RecordsPayload encodes an ordered batch of delivered records.
+func RecordsPayload(records []Record) []byte {
+	p := make([]byte, 2)
+	binary.BigEndian.PutUint16(p, uint16(len(records)))
+	for _, record := range records {
+		next := make([]byte, 12+len(record.Data))
+		binary.BigEndian.PutUint64(next[:8], record.Offset)
+		binary.BigEndian.PutUint32(next[8:12], uint32(len(record.Data)))
+		copy(next[12:], record.Data)
+		p = append(p, next...)
+	}
+	return p
+}
+
+// DecodeRecords validates and decodes a delivered record batch.
+func DecodeRecords(p []byte) ([]Record, error) {
+	if len(p) < 2 {
+		return nil, errors.New("records payload is too short")
+	}
+	count := int(binary.BigEndian.Uint16(p[:2]))
+	p = p[2:]
+	records := make([]Record, 0, count)
+	for range count {
+		if len(p) < 12 {
+			return nil, errors.New("truncated record")
+		}
+		n := binary.BigEndian.Uint32(p[8:12])
+		if int(n) > len(p)-12 {
+			return nil, errors.New("record length mismatch")
+		}
+		records = append(records, Record{Offset: binary.BigEndian.Uint64(p[:8]), Data: append([]byte(nil), p[12:12+int(n)]...)})
+		p = p[12+int(n):]
+	}
+	if len(p) != 0 {
+		return nil, errors.New("trailing record bytes")
+	}
+	return records, nil
+}
+
+// ErrorPayload encodes a broker error message.
+func ErrorPayload(message string) []byte { return []byte(message) }
+
+// DecodeError converts a broker error payload into a Go error.
+func DecodeError(p []byte) error { return fmt.Errorf("broker: %s", string(p)) }
+
+func consumerPrefix(partition uint16, consumer string, tail int) []byte {
+	p := make([]byte, 4+len(consumer)+tail)
+	binary.BigEndian.PutUint16(p, partition)
+	binary.BigEndian.PutUint16(p[2:4], uint16(len(consumer)))
+	copy(p[4:], consumer)
+	return p
+}
+
+func decodeConsumerPrefix(p []byte) (uint16, string, []byte, error) {
+	if len(p) < 4 {
+		return 0, "", nil, errors.New("consumer payload is too short")
+	}
+	n := int(binary.BigEndian.Uint16(p[2:4]))
+	if n == 0 || n > MaxConsumerBytes || len(p) < 4+n {
+		return 0, "", nil, errors.New("invalid consumer name")
+	}
+	return binary.BigEndian.Uint16(p[:2]), string(p[4 : 4+n]), p[4+n:], nil
+}
+
+func validConsumer(consumer string) error {
+	if len(consumer) == 0 || len(consumer) > MaxConsumerBytes {
+		return errors.New("consumer name must be 1-128 bytes")
+	}
+	return nil
+}
