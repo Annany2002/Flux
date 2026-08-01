@@ -5,7 +5,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -325,6 +325,6 @@ func (b *Broker) partition(topicID, partitionID uint16) (*partition, error) {
 }
 
 func failure(topicID uint16, err error) protocol.Frame {
-	log.Printf("event=protocol_error topic=%d error=%q", topicID, err.Error())
+	slog.Error("protocol error", "topic", topicID, "error", err)
 	return protocol.Frame{Type: protocol.Error, TopicID: topicID, Payload: protocol.ErrorPayload(err.Error())}
 }

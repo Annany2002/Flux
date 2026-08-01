@@ -2,7 +2,7 @@ package main
 
 import (
 	"flag"
-	"log"
+	"log/slog"
 	"net"
 	"net/http"
 	"os"
@@ -13,39 +13,46 @@ import (
 )
 
 func main() {
+	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
+	slog.SetDefault(logger)
+
 	configPath := flag.String("config", "flux.json", "broker configuration path")
 	listenAddress := flag.String("listen", "127.0.0.1:7411", "TCP listen address")
 	metricsAddress := flag.String("metrics", "", "HTTP metrics listen address (e.g. 127.0.0.1:9090)")
 	flag.Parse()
 	config, err := broker.LoadConfig(*configPath)
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("failed to load configuration", "error", err)
+		os.Exit(1)
 	}
 	if *metricsAddress != "" {
 		config.MetricsAddress = *metricsAddress
 	}
 	instance, err := broker.New(config)
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("failed to initialize broker", "error", err)
+		os.Exit(1)
 	}
 	defer instance.Close()
 	listener, err := net.Listen("tcp", *listenAddress)
 	if err != nil {
-		log.Fatal(err)
+		slog.Error("failed to listen on TCP address", "address", *listenAddress, "error", err)
+		os.Exit(1)
 	}
 	defer listener.Close()
 
 	if config.MetricsAddress != "" {
 		metricsListener, err := net.Listen("tcp", config.MetricsAddress)
 		if err != nil {
-			log.Fatal(err)
+			slog.Error("failed to listen on metrics address", "address", config.MetricsAddress, "error", err)
+			os.Exit(1)
 		}
 		defer metricsListener.Close()
 		server := &http.Server{Handler: instance.MetricsHandler()}
 		go func() {
 			_ = server.Serve(metricsListener)
 		}()
-		log.Printf("event=metrics_started address=%s", config.MetricsAddress)
+		slog.Info("metrics server started", "address", config.MetricsAddress)
 	}
 
 	go func() {
@@ -55,8 +62,9 @@ func main() {
 		listener.Close()
 		instance.Close()
 	}()
-	log.Printf("event=broker_started address=%s data_dir=%s", *listenAddress, config.DataDir)
+	slog.Info("broker started", "address", *listenAddress, "data_dir", config.DataDir)
 	if err := instance.Serve(listener); err != nil {
-		log.Fatal(err)
+		slog.Error("broker serve error", "error", err)
+		os.Exit(1)
 	}
 }

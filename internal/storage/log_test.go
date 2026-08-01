@@ -72,4 +72,3 @@ func TestPartitionLogReadBeyondEnd(t *testing.T) {
 		t.Fatal("expected error reading beyond log end")
 	}
 }
-
