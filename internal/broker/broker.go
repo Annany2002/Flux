@@ -167,8 +167,8 @@ func (b *Broker) serveConnection(connection net.Conn) {
 	defer atomic.AddInt64(&b.activeConnections, -1)
 	defer connection.Close()
 	if tcp, ok := connection.(*net.TCPConn); ok {
-		tcp.SetNoDelay(true)
-		tcp.SetKeepAlive(true)
+		_ = tcp.SetNoDelay(true)
+		_ = tcp.SetKeepAlive(true)
 	}
 	reader := bufio.NewReader(connection)
 	writer := bufio.NewWriter(connection)
