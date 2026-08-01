@@ -18,7 +18,10 @@ cp flux.example.json flux.json
 go run ./cmd/fluxd -config flux.json
 go run ./cmd/flux publish -topic 1 -partition 0 -data hello
 go run ./cmd/flux consume -topic 1 -partition 0 -consumer demo -start earliest
+go run ./cmd/flux consume -topic 1 -partition 0 -consumer demo -start latest -follow
 ```
+
+Use `-follow` to keep fetching new messages until interrupted. `-poll` sets the delay between empty fetches (default `500ms`).
 
 The config uses static topics. `sync_interval` accepts Go durations; use `"0s"` for `fsync` per publish. Closed segments are removed every minute when either `retention_age` or `retention_bytes` is exceeded. A durable consumer that falls behind the earliest retained offset receives an error and must use a new consumer name in v1.
 
