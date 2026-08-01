@@ -19,11 +19,13 @@ go run ./cmd/fluxd -config flux.json
 go run ./cmd/flux publish -topic 1 -partition 0 -data hello
 go run ./cmd/flux consume -topic 1 -partition 0 -consumer demo -start earliest
 go run ./cmd/flux consume -topic 1 -partition 0 -consumer demo -start latest -follow
+go run ./cmd/flux seek -topic 1 -partition 0 -consumer demo -to earliest
+go run ./cmd/flux committed -topic 1 -partition 0 -consumer demo
 ```
 
 Use `-follow` to keep fetching new messages until interrupted. `-poll` sets the delay between empty fetches (default `500ms`).
 
-The config uses static topics. `sync_interval` accepts Go durations; use `"0s"` for `fsync` per publish. Closed segments are removed every minute when either `retention_age` or `retention_bytes` is exceeded. A durable consumer that falls behind the earliest retained offset receives an error and must use a new consumer name in v1.
+The config uses static topics. `sync_interval` accepts Go durations; use `"0s"` for `fsync` per publish. Closed segments are removed every minute when either `retention_age` or `retention_bytes` is exceeded. A durable consumer that falls behind the earliest retained offset receives an error, but can use `flux seek` (or client `Seek`) to reset position to `earliest`, `latest`, or a target offset.
 
 ## Protocol
 
@@ -33,7 +35,7 @@ Each frame is big-endian:
 [4 bytes body length][1 byte type][2 bytes topic ID][1 byte flags][payload]
 ```
 
-Payloads are bounded to 4 MiB. Client operations are `PUBLISH`, `SUBSCRIBE`, `FETCH`, `ACK`, `NACK`, and `HEARTBEAT`. `SUBSCRIBE` establishes a named consumer and first-use start (`earliest` or `latest`). `FETCH` returns an ordered bounded batch. `ACK` commits a contiguous offset; `NACK` advances nothing.
+Payloads are bounded to 4 MiB. Client operations are `PUBLISH`, `SUBSCRIBE`, `FETCH`, `ACK`, `NACK`, `HEARTBEAT`, `SEEK`, and `COMMITTED`. `SUBSCRIBE` establishes a named consumer and first-use start (`earliest` or `latest`). `FETCH` returns an ordered bounded batch. `ACK` commits a contiguous offset; `NACK` advances nothing. `SEEK` repositions consumer offsets. `COMMITTED` queries current committed offsets.
 
 The public Go client is in [`client`](client). It serializes requests per TCP connection; use separate clients for concurrent publishers.
 
@@ -63,4 +65,4 @@ Tests cover framing validation, sparse multi-segment reads, incomplete-record re
 
 ## Deliberately out of scope
 
-Consumer groups, authentication/TLS, dynamic topic administration, retention-safe consumer reset, replication, and disk-failure tolerance.
+Consumer groups, authentication/TLS, dynamic topic administration, replication, and disk-failure tolerance.
