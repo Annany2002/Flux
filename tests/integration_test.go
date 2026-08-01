@@ -330,6 +330,137 @@ func TestBrokerMetricsEndpoint(t *testing.T) {
 	}
 }
 
+func TestConsumerCommittedQuery(t *testing.T) {
+	address, closeBroker := startBroker(t)
+	defer closeBroker()
+
+	c, err := client.Dial(address, 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer c.Close()
+
+	// Query uncommitted consumer
+	_, exists, err := c.Committed(1, 0, "unknown_consumer")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if exists {
+		t.Fatal("expected exists=false for new consumer")
+	}
+
+	// Publish, subscribe, fetch, and ack
+	if _, err := c.Publish(1, 0, []byte("message1")); err != nil {
+		t.Fatal(err)
+	}
+	sub, err := c.Subscribe(1, 0, "query_consumer", protocol.Earliest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := c.Fetch(sub, 10, 1024)
+	if err != nil || len(records) == 0 {
+		t.Fatalf("expected record, got %#v err=%v", records, err)
+	}
+	if err := c.Ack(sub, records[0].Offset); err != nil {
+		t.Fatal(err)
+	}
+
+	// Query committed offset
+	committedOffset, exists, err := c.Committed(1, 0, "query_consumer")
+	if err != nil || !exists {
+		t.Fatalf("expected committed offset, exists=%v err=%v", exists, err)
+	}
+	if committedOffset != records[0].Offset {
+		t.Fatalf("expected committed offset %d, got %d", records[0].Offset, committedOffset)
+	}
+}
+
+func TestConsumerSeekAndRetentionReset(t *testing.T) {
+	dataDir := t.TempDir()
+	instance, err := broker.New(broker.Config{
+		DataDir:        dataDir,
+		SegmentBytes:   1024,
+		IndexEvery:     1,
+		SyncInterval:   time.Millisecond,
+		RetentionAge:   time.Millisecond,
+		RetentionBytes: 1024,
+		MaxConnections: 16,
+		Topics:         []broker.TopicConfig{{ID: 1, Name: "events", Partitions: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = instance.Serve(listener) }()
+	defer func() {
+		listener.Close()
+		instance.Close()
+	}()
+
+	producer, err := client.Dial(listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+
+	payload := make([]byte, 200)
+	for i := range payload {
+		payload[i] = 'a'
+	}
+	if _, err := producer.Publish(1, 0, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	consumer, err := client.Dial(listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+
+	sub, err := consumer.Subscribe(1, 0, "reset_consumer", protocol.Earliest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := consumer.Fetch(sub, 10, 1024)
+	if err != nil || len(records) == 0 {
+		t.Fatal(err)
+	}
+	if err := consumer.Ack(sub, records[0].Offset); err != nil {
+		t.Fatal(err)
+	}
+
+	// Trigger retention pruning
+	for i := 0; i < 25; i++ {
+		if _, err := producer.Publish(1, 0, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Consumer gets error due to falling behind retention
+	_, err = consumer.Fetch(sub, 10, 1024)
+	if err == nil {
+		t.Fatal("expected retention error before seek")
+	}
+
+	// Retention-safe consumer reset using Seek (SeekEarliest)
+	newOffset, err := consumer.Seek(sub, protocol.SeekEarliest, 0)
+	if err != nil {
+		t.Fatalf("expected SeekEarliest to succeed, got %v", err)
+	}
+	if newOffset == 0 {
+		t.Fatal("expected newOffset to be > 0 after retention pruning")
+	}
+
+	// Fetching after Seek returns remaining retained records cleanly
+	recordsAfterSeek, err := consumer.Fetch(sub, 10, 1024)
+	if err != nil || len(recordsAfterSeek) == 0 {
+		t.Fatalf("expected records after seek, got %#v err=%v", recordsAfterSeek, err)
+	}
+}
+
 func startBroker(t *testing.T) (string, func()) {
 	t.Helper()
 	instance, err := broker.New(broker.Config{DataDir: t.TempDir(), SegmentBytes: 1024, IndexEvery: 1, SyncInterval: time.Millisecond, MaxConnections: 16, Topics: []broker.TopicConfig{{ID: 1, Name: "events", Partitions: 1}}})
