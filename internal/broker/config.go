@@ -18,6 +18,7 @@ type TopicConfig struct {
 // Config defines broker storage, durability, retention, and topic settings.
 type Config struct {
 	DataDir        string        `json:"data_dir"`
+	MetricsAddress string        `json:"metrics_address"`
 	SegmentBytes   int64         `json:"segment_bytes"`
 	IndexEvery     uint64        `json:"index_every"`
 	SyncInterval   time.Duration `json:"sync_interval"`
@@ -44,6 +45,7 @@ func LoadConfig(path string) (Config, error) {
 func (c *Config) UnmarshalJSON(bytes []byte) error {
 	type configFile struct {
 		DataDir        string        `json:"data_dir"`
+		MetricsAddress string        `json:"metrics_address"`
 		SegmentBytes   int64         `json:"segment_bytes"`
 		IndexEvery     uint64        `json:"index_every"`
 		SyncInterval   string        `json:"sync_interval"`
@@ -64,7 +66,7 @@ func (c *Config) UnmarshalJSON(bytes []byte) error {
 	if err != nil {
 		return fmt.Errorf("retention_age: %w", err)
 	}
-	*c = Config{DataDir: value.DataDir, SegmentBytes: value.SegmentBytes, IndexEvery: value.IndexEvery, SyncInterval: interval, RetentionAge: retentionAge, RetentionBytes: value.RetentionBytes, MaxConnections: value.MaxConnections, Topics: value.Topics}
+	*c = Config{DataDir: value.DataDir, MetricsAddress: value.MetricsAddress, SegmentBytes: value.SegmentBytes, IndexEvery: value.IndexEvery, SyncInterval: interval, RetentionAge: retentionAge, RetentionBytes: value.RetentionBytes, MaxConnections: value.MaxConnections, Topics: value.Topics}
 	return nil
 }
 

@@ -2,27 +2,53 @@ package broker
 
 import (
 	"bufio"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/Annany2002/flux/internal/protocol"
 	"github.com/Annany2002/flux/internal/storage"
 )
 
+// PartitionStats describes current offset bounds for one topic partition.
+type PartitionStats struct {
+	TopicID        uint16 `json:"topic_id"`
+	PartitionID    uint16 `json:"partition_id"`
+	EarliestOffset uint64 `json:"earliest_offset"`
+	NextOffset     uint64 `json:"next_offset"`
+}
+
+// StatsSnapshot captures point-in-time runtime metrics and partition statistics.
+type StatsSnapshot struct {
+	ActiveConnections   int64            `json:"active_connections"`
+	TotalPublished      uint64           `json:"total_published"`
+	TotalFetched        uint64           `json:"total_fetched"`
+	TotalBytesPublished uint64           `json:"total_bytes_published"`
+	TotalBytesFetched   uint64           `json:"total_bytes_fetched"`
+	Partitions          []PartitionStats `json:"partitions"`
+}
+
 // Broker serves static topics from durable local partition logs.
 type Broker struct {
-	config     Config
-	partitions map[uint16][]*partition
-	consumers  *storage.ConsumerStore
-	sem        chan struct{}
-	closeOnce  sync.Once
-	closed     chan struct{}
+	config              Config
+	partitions          map[uint16][]*partition
+	consumers           *storage.ConsumerStore
+	sem                 chan struct{}
+	closeOnce           sync.Once
+	closed              chan struct{}
+	activeConnections   int64
+	totalPublished      uint64
+	totalFetched        uint64
+	totalBytesPublished uint64
+	totalBytesFetched   uint64
 }
 
 // New opens all configured topic partitions and restores durable consumer state.
@@ -52,6 +78,40 @@ func New(config Config) (*Broker, error) {
 		broker.partitions[topic.ID] = partitions
 	}
 	return broker, nil
+}
+
+// Stats computes a snapshot of connection, throughput, and partition stats.
+func (b *Broker) Stats() StatsSnapshot {
+	stats := StatsSnapshot{
+		ActiveConnections:   atomic.LoadInt64(&b.activeConnections),
+		TotalPublished:      atomic.LoadUint64(&b.totalPublished),
+		TotalFetched:        atomic.LoadUint64(&b.totalFetched),
+		TotalBytesPublished: atomic.LoadUint64(&b.totalBytesPublished),
+		TotalBytesFetched:   atomic.LoadUint64(&b.totalBytesFetched),
+	}
+	for topicID, partitions := range b.partitions {
+		for partitionID, partition := range partitions {
+			earliest, next, err := partition.Bounds()
+			if err != nil {
+				continue
+			}
+			stats.Partitions = append(stats.Partitions, PartitionStats{
+				TopicID:        topicID,
+				PartitionID:    uint16(partitionID),
+				EarliestOffset: earliest,
+				NextOffset:     next,
+			})
+		}
+	}
+	return stats
+}
+
+// MetricsHandler returns an http.Handler serving JSON metrics.
+func (b *Broker) MetricsHandler() http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(b.Stats())
+	})
 }
 
 // Serve accepts TCP clients until the listener is closed or the broker shuts down.
@@ -103,6 +163,8 @@ func (b *Broker) Close() error {
 }
 
 func (b *Broker) serveConnection(connection net.Conn) {
+	atomic.AddInt64(&b.activeConnections, 1)
+	defer atomic.AddInt64(&b.activeConnections, -1)
 	defer connection.Close()
 	if tcp, ok := connection.(*net.TCPConn); ok {
 		tcp.SetNoDelay(true)
@@ -111,6 +173,7 @@ func (b *Broker) serveConnection(connection net.Conn) {
 	reader := bufio.NewReader(connection)
 	writer := bufio.NewWriter(connection)
 	subscriptions := make(map[storage.ConsumerKey]protocol.Start)
+	readOffsets := make(map[storage.ConsumerKey]uint64)
 	delivered := make(map[storage.ConsumerKey]uint64)
 	for {
 		if err := connection.SetReadDeadline(time.Now().Add(60 * time.Second)); err != nil {
@@ -120,14 +183,14 @@ func (b *Broker) serveConnection(connection net.Conn) {
 		if err != nil {
 			return
 		}
-		response := b.handle(frame, subscriptions, delivered)
+		response := b.handle(frame, subscriptions, readOffsets, delivered)
 		if err := protocol.WriteFrame(writer, response); err != nil {
 			return
 		}
 	}
 }
 
-func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.ConsumerKey]protocol.Start, delivered map[storage.ConsumerKey]uint64) protocol.Frame {
+func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.ConsumerKey]protocol.Start, readOffsets map[storage.ConsumerKey]uint64, delivered map[storage.ConsumerKey]uint64) protocol.Frame {
 	switch frame.Type {
 	case protocol.Publish:
 		partitionID, data, err := protocol.DecodePublish(frame.Payload)
@@ -145,6 +208,8 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 		if err != nil {
 			return failure(frame.TopicID, err)
 		}
+		atomic.AddUint64(&b.totalPublished, 1)
+		atomic.AddUint64(&b.totalBytesPublished, uint64(len(data)))
 		return protocol.Frame{Type: protocol.Published, TopicID: frame.TopicID, Payload: protocol.OffsetPayload(offset)}
 	case protocol.Subscribe:
 		partitionID, consumer, start, err := protocol.DecodeSubscribe(frame.Payload)
@@ -171,6 +236,9 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 				return failure(frame.TopicID, err)
 			}
 		}
+		if start == protocol.Latest {
+			readOffsets[key] = offset
+		}
 		return protocol.Frame{Type: protocol.Subscribed, TopicID: frame.TopicID, Payload: protocol.OffsetPayload(offset)}
 	case protocol.Fetch:
 		partitionID, consumer, maxRecords, maxBytes, err := protocol.DecodeFetch(frame.Payload)
@@ -190,10 +258,7 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 		if exists {
 			offset++
 		} else if start == protocol.Latest {
-			_, offset, err = partition.Bounds()
-			if err != nil {
-				return failure(frame.TopicID, err)
-			}
+			offset = readOffsets[key]
 		} else {
 			offset, _, err = partition.Bounds()
 			if err != nil {
@@ -208,12 +273,19 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 			return failure(frame.TopicID, err)
 		}
 		result := make([]protocol.Record, len(records))
+		bytesFetched := 0
 		for i, record := range records {
 			result[i] = protocol.Record{Offset: record.Offset, Data: record.Data}
+			bytesFetched += len(record.Data)
 		}
 		if len(result) > 0 {
 			delivered[key] = result[len(result)-1].Offset
+			if start == protocol.Latest {
+				readOffsets[key] = result[len(result)-1].Offset + 1
+			}
 		}
+		atomic.AddUint64(&b.totalFetched, uint64(len(records)))
+		atomic.AddUint64(&b.totalBytesFetched, uint64(bytesFetched))
 		return protocol.Frame{Type: protocol.Records, TopicID: frame.TopicID, Payload: protocol.RecordsPayload(result)}
 	case protocol.Ack:
 		partitionID, consumer, offset, err := protocol.DecodeAck(frame.Payload)

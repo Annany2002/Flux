@@ -54,4 +54,22 @@ func TestPartitionLogRecoversAndReadsAcrossSegments(t *testing.T) {
 	if log.EarliestOffset() == 0 {
 		t.Fatal("expected retention to remove closed oldest segment")
 	}
+	_, err = log.ReadFrom(0, 10, 1024)
+	if err != ErrOffsetUnavailable {
+		t.Fatalf("expected ErrOffsetUnavailable, got %v", err)
+	}
 }
+
+func TestPartitionLogReadBeyondEnd(t *testing.T) {
+	dir := t.TempDir()
+	log, err := OpenPartitionLog(dir, LogConfig{SegmentBytes: 1024, IndexEvery: 1})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer log.Close()
+	_, err = log.ReadFrom(100, 10, 1024)
+	if err == nil {
+		t.Fatal("expected error reading beyond log end")
+	}
+}
+
