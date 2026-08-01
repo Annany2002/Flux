@@ -15,15 +15,19 @@ import (
 
 func main() {
 	if len(os.Args) < 2 {
-		log.Fatal("usage: flux publish|consume [flags]")
+		log.Fatal("usage: flux publish|consume|seek|committed [flags]")
 	}
 	switch os.Args[1] {
 	case "publish":
 		publish(os.Args[2:])
 	case "consume":
 		consume(os.Args[2:])
+	case "seek":
+		seek(os.Args[2:])
+	case "committed":
+		committed(os.Args[2:])
 	default:
-		log.Fatal("usage: flux publish|consume [flags]")
+		log.Fatal("usage: flux publish|consume|seek|committed [flags]")
 	}
 }
 
@@ -100,5 +104,67 @@ func consume(args []string) {
 			case <-time.After(*poll):
 			}
 		}
+	}
+}
+
+func seek(args []string) {
+	flags := flag.NewFlagSet("seek", flag.ExitOnError)
+	address := flags.String("address", "127.0.0.1:7411", "broker address")
+	topic := flags.Uint("topic", 1, "topic ID")
+	partition := flags.Uint("partition", 0, "partition ID")
+	consumer := flags.String("consumer", "demo", "durable consumer name")
+	to := flags.String("to", "earliest", "target: earliest, latest, or offset N")
+	_ = flags.Parse(args)
+
+	connection, err := client.Dial(*address, 5*time.Second)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer connection.Close()
+
+	sub := client.Subscription{TopicID: uint16(*topic), Partition: uint16(*partition), Consumer: *consumer}
+	var target protocol.SeekTarget
+	var offset uint64
+	switch *to {
+	case "earliest":
+		target = protocol.SeekEarliest
+	case "latest":
+		target = protocol.SeekLatest
+	default:
+		target = protocol.SeekOffset
+		if _, err := fmt.Sscanf(*to, "%d", &offset); err != nil {
+			log.Fatalf("invalid seek target %q: must be earliest, latest, or an offset integer", *to)
+		}
+	}
+
+	newOffset, err := connection.Seek(sub, target, offset)
+	if err != nil {
+		log.Fatal(err)
+	}
+	fmt.Printf("seek successful: consumer %s at offset %d\n", *consumer, newOffset)
+}
+
+func committed(args []string) {
+	flags := flag.NewFlagSet("committed", flag.ExitOnError)
+	address := flags.String("address", "127.0.0.1:7411", "broker address")
+	topic := flags.Uint("topic", 1, "topic ID")
+	partition := flags.Uint("partition", 0, "partition ID")
+	consumer := flags.String("consumer", "demo", "durable consumer name")
+	_ = flags.Parse(args)
+
+	connection, err := client.Dial(*address, 5*time.Second)
+	if err != nil {
+		log.Fatal(err)
+	}
+	defer connection.Close()
+
+	offset, exists, err := connection.Committed(uint16(*topic), uint16(*partition), *consumer)
+	if err != nil {
+		log.Fatal(err)
+	}
+	if !exists {
+		fmt.Printf("consumer %s has no committed offset on topic %d partition %d\n", *consumer, *topic, *partition)
+	} else {
+		fmt.Printf("consumer %s committed offset: %d\n", *consumer, offset)
 	}
 }
