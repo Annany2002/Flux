@@ -90,6 +90,36 @@ func (c *Client) Nack(subscription Subscription) error {
 	return err
 }
 
+// Seek repositions the subscription to target (SeekEarliest, SeekLatest, or SeekOffset with specific offset).
+func (c *Client) Seek(subscription Subscription, target protocol.SeekTarget, offset uint64) (uint64, error) {
+	payload, err := protocol.SeekPayload(subscription.Partition, subscription.Consumer, target, offset)
+	if err != nil {
+		return 0, err
+	}
+	response, err := c.request(protocol.Frame{Type: protocol.Seek, TopicID: subscription.TopicID, Payload: payload}, protocol.Seeked)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
+// Committed queries the most recently acknowledged offset for a consumer.
+func (c *Client) Committed(topicID, partition uint16, consumer string) (uint64, bool, error) {
+	payload, err := protocol.CommittedPayload(partition, consumer)
+	if err != nil {
+		return 0, false, err
+	}
+	response, err := c.request(protocol.Frame{Type: protocol.Committed, TopicID: topicID, Payload: payload}, protocol.CommittedOffset)
+	if err != nil {
+		return 0, false, err
+	}
+	exists, offset, err := protocol.DecodeCommittedOffset(response.Payload)
+	if err != nil {
+		return 0, false, err
+	}
+	return offset, exists, nil
+}
+
 // Close releases the underlying TCP connection.
 func (c *Client) Close() error { return c.connection.Close() }
 

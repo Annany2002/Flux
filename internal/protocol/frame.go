@@ -31,6 +31,10 @@ const (
 	Nack
 	Heartbeat
 	Error
+	Seek
+	Seeked
+	Committed
+	CommittedOffset
 )
 
 // Frame is a length-prefixed Flux wire message.

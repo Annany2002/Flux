@@ -27,3 +27,37 @@ func TestDecodePublishRejectsLengthMismatch(t *testing.T) {
 		t.Fatal("expected invalid payload error")
 	}
 }
+
+func TestSeekPayloadRoundTrip(t *testing.T) {
+	payload, err := SeekPayload(0, "demo", SeekOffset, 42)
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, consumer, target, offset, err := DecodeSeek(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part != 0 || consumer != "demo" || target != SeekOffset || offset != 42 {
+		t.Fatalf("unexpected seek decode: part=%d consumer=%s target=%d offset=%d", part, consumer, target, offset)
+	}
+}
+
+func TestCommittedPayloadRoundTrip(t *testing.T) {
+	payload, err := CommittedPayload(0, "demo")
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, consumer, err := DecodeCommitted(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part != 0 || consumer != "demo" {
+		t.Fatalf("unexpected committed decode: part=%d consumer=%s", part, consumer)
+	}
+
+	resPayload := CommittedOffsetPayload(true, 100)
+	exists, offset, err := DecodeCommittedOffset(resPayload)
+	if err != nil || !exists || offset != 100 {
+		t.Fatalf("unexpected committed offset decode: exists=%v offset=%d err=%v", exists, offset, err)
+	}
+}

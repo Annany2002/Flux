@@ -82,6 +82,34 @@ func (s *ConsumerStore) Commit(key ConsumerKey, offset uint64) error {
 	return nil
 }
 
+// SetPosition durably updates key to offset, allowing explicit seeking and repositioning.
+func (s *ConsumerStore) SetPosition(key ConsumerKey, offset uint64) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if len(key.Name) == 0 || len(key.Name) > 128 {
+		return errors.New("invalid consumer name")
+	}
+	payload := make([]byte, 14+len(key.Name))
+	binary.BigEndian.PutUint16(payload[:2], key.TopicID)
+	binary.BigEndian.PutUint16(payload[2:4], key.Partition)
+	binary.BigEndian.PutUint16(payload[4:6], uint16(len(key.Name)))
+	copy(payload[6:6+len(key.Name)], key.Name)
+	binary.BigEndian.PutUint64(payload[6+len(key.Name):], offset)
+	var size [4]byte
+	binary.BigEndian.PutUint32(size[:], uint32(len(payload)))
+	if _, err := s.file.Write(size[:]); err != nil {
+		return err
+	}
+	if _, err := s.file.Write(payload); err != nil {
+		return err
+	}
+	if err := s.file.Sync(); err != nil {
+		return err
+	}
+	s.positions[key] = offset
+	return nil
+}
+
 // Close releases the consumer metadata log.
 func (s *ConsumerStore) Close() error {
 	s.mu.Lock()

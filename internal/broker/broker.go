@@ -308,6 +308,52 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 		return protocol.Frame{Type: protocol.Acked, TopicID: frame.TopicID}
 	case protocol.Heartbeat:
 		return protocol.Frame{Type: protocol.Heartbeat, TopicID: frame.TopicID}
+	case protocol.Seek:
+		partitionID, consumer, target, targetOffset, err := protocol.DecodeSeek(frame.Payload)
+		if err != nil {
+			return failure(frame.TopicID, err)
+		}
+		partition, err := b.partition(frame.TopicID, partitionID)
+		if err != nil {
+			return failure(frame.TopicID, err)
+		}
+		earliest, next, err := partition.Bounds()
+		if err != nil {
+			return failure(frame.TopicID, err)
+		}
+		var newOffset uint64
+		switch target {
+		case protocol.SeekEarliest:
+			newOffset = earliest
+		case protocol.SeekLatest:
+			newOffset = next
+		case protocol.SeekOffset:
+			if targetOffset < earliest || targetOffset > next {
+				return failure(frame.TopicID, fmt.Errorf("target offset %d out of retained bounds [%d, %d]", targetOffset, earliest, next))
+			}
+			newOffset = targetOffset
+		}
+		key := storage.ConsumerKey{TopicID: frame.TopicID, Partition: partitionID, Name: consumer}
+		if newOffset > 0 {
+			if err := b.consumers.SetPosition(key, newOffset-1); err != nil {
+				return failure(frame.TopicID, err)
+			}
+		} else {
+			if err := b.consumers.SetPosition(key, 0); err != nil {
+				return failure(frame.TopicID, err)
+			}
+		}
+		readOffsets[key] = newOffset
+		delete(delivered, key)
+		return protocol.Frame{Type: protocol.Seeked, TopicID: frame.TopicID, Payload: protocol.OffsetPayload(newOffset)}
+	case protocol.Committed:
+		partitionID, consumer, err := protocol.DecodeCommitted(frame.Payload)
+		if err != nil {
+			return failure(frame.TopicID, err)
+		}
+		key := storage.ConsumerKey{TopicID: frame.TopicID, Partition: partitionID, Name: consumer}
+		offset, exists := b.consumers.Position(key)
+		return protocol.Frame{Type: protocol.CommittedOffset, TopicID: frame.TopicID, Payload: protocol.CommittedOffsetPayload(exists, offset)}
 	default:
 		return failure(frame.TopicID, errors.New("unsupported frame type"))
 	}
