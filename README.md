@@ -11,6 +11,44 @@ Flux is a small, single-node durable pub/sub broker written in Go. It uses a raw
 
 Flux is not replicated. An acknowledged record survives a process or OS crash after its `fsync`, but not disk or node failure. A batched `fsync` policy trades a bounded acknowledgement delay for throughput.
 
+## Architecture
+
+```mermaid
+flowchart TD
+    Client["Go Client / CLI"] -->|TCP Binary Frames| Server["Broker Conn Handler"]
+    Server -->|Channel Request| Partition["Partition Worker Loop"]
+    Server -->|Commit / Seek| ConsumerStore["Consumer Store"]
+
+    subgraph Storage ["Partition Storage Engine"]
+        Partition -->|Append Record| ActiveLog["Active .log Segment"]
+        Partition -->|Sparse Entry| IndexFile["Sparse .idx Index"]
+        Partition -->|Batch Fsync| Disk[("Persistent Disk")]
+    end
+
+    subgraph DurableState ["Consumer Metadata"]
+        ConsumerStore -->|Append & Sync| ConsumerLog["consumers.log"]
+    end
+```
+
+### Core Subsystems
+
+#### 1. Binary Wire Protocol (`internal/protocol`)
+Clients communicate over TCP using a custom big-endian framed protocol. Each frame contains a 4-byte body length header, 1-byte operation type, 2-byte topic ID, 1-byte flags, and bounded payload (up to 4 MiB). Operations include `PUBLISH`, `SUBSCRIBE`, `FETCH`, `ACK`, `NACK`, `HEARTBEAT`, `SEEK`, and `COMMITTED`.
+
+#### 2. Lock-Free Partition Concurrency (`internal/broker`)
+To eliminate lock contention on storage paths, each topic partition executes a single-threaded actor-style worker loop (`partition.run()`).
+- **Publish Requests**: Batched in an internal queue channel. Flushed to disk synchronously per publish when `sync_interval` is `"0s"`, or periodically based on the configured duration.
+- **Read & Bounds Queries**: Processed sequentially through partition channels, ensuring strict order without log mutexes.
+- **Retention Enforcement**: Closed log segments exceeding `retention_age` or `retention_bytes` are automatically pruned during flush ticks.
+
+#### 3. Storage & Indexing Engine (`internal/storage/log.go`)
+- **Append-Only Segments**: Log data is stored in 128 MiB `.log` segments. Records are formatted as `[4-byte data length][8-byte offset][payload]`.
+- **Sparse Indexing**: Matching `.idx` files store 16-byte index entries `[8-byte offset][8-byte position]` every `N` records (default 64). Reads use binary search over sparse index entries to seek directly to target log offsets.
+- **Crash Recovery**: Startup scans the active segment, truncates un-synced/incomplete trailing bytes from ungraceful crashes, and rebuilds missing sparse index entries.
+
+#### 4. Durable Consumer State (`internal/storage/consumers.go`)
+Consumer offset positions are tracked independently from partition logs in an append-only `consumers.log` file. Each `ACK` or `SEEK` appends a 14+N byte position entry and triggers an immediate `fsync`, guaranteeing durable consumer position recovery across broker restarts.
+
 ## Run
 
 ```sh
