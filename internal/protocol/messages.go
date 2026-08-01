@@ -188,3 +188,72 @@ func validConsumer(consumer string) error {
 	}
 	return nil
 }
+
+// SeekTarget specifies how a SEEK frame should reposition consumer offsets.
+type SeekTarget uint8
+
+const (
+	SeekEarliest SeekTarget = iota
+	SeekLatest
+	SeekOffset
+)
+
+// SeekPayload encodes a consumer seek request payload.
+func SeekPayload(partition uint16, consumer string, target SeekTarget, offset uint64) ([]byte, error) {
+	if err := validConsumer(consumer); err != nil {
+		return nil, err
+	}
+	p := consumerPrefix(partition, consumer, 9)
+	tail := p[len(p)-9:]
+	tail[0] = byte(target)
+	binary.BigEndian.PutUint64(tail[1:], offset)
+	return p, nil
+}
+
+// DecodeSeek validates and decodes a SEEK payload.
+func DecodeSeek(p []byte) (uint16, string, SeekTarget, uint64, error) {
+	partition, consumer, tail, err := decodeConsumerPrefix(p)
+	if err != nil || len(tail) != 9 {
+		return 0, "", 0, 0, errors.New("invalid seek payload")
+	}
+	target := SeekTarget(tail[0])
+	if target != SeekEarliest && target != SeekLatest && target != SeekOffset {
+		return 0, "", 0, 0, errors.New("invalid seek target")
+	}
+	return partition, consumer, target, binary.BigEndian.Uint64(tail[1:]), nil
+}
+
+// CommittedPayload encodes a consumer committed offset query payload.
+func CommittedPayload(partition uint16, consumer string) ([]byte, error) {
+	if err := validConsumer(consumer); err != nil {
+		return nil, err
+	}
+	return consumerPrefix(partition, consumer, 0), nil
+}
+
+// DecodeCommitted validates and decodes a COMMITTED payload.
+func DecodeCommitted(p []byte) (uint16, string, error) {
+	partition, consumer, tail, err := decodeConsumerPrefix(p)
+	if err != nil || len(tail) != 0 {
+		return 0, "", errors.New("invalid committed query payload")
+	}
+	return partition, consumer, nil
+}
+
+// CommittedOffsetPayload encodes a COMMITTED_OFFSET response payload.
+func CommittedOffsetPayload(exists bool, offset uint64) []byte {
+	p := make([]byte, 9)
+	if exists {
+		p[0] = 1
+	}
+	binary.BigEndian.PutUint64(p[1:], offset)
+	return p
+}
+
+// DecodeCommittedOffset validates and decodes a COMMITTED_OFFSET payload.
+func DecodeCommittedOffset(p []byte) (bool, uint64, error) {
+	if len(p) != 9 {
+		return false, 0, errors.New("committed offset payload length mismatch")
+	}
+	return p[0] == 1, binary.BigEndian.Uint64(p[1:]), nil
+}
