@@ -110,6 +110,9 @@ func (p *partition) run() {
 	}
 	pending := make([]publishRequest, 0, 64)
 	flush := func() {
+		if p.retentionAge > 0 || p.retentionBytes > 0 {
+			_ = p.log.Retain(p.retentionAge, p.retentionBytes)
+		}
 		if len(pending) == 0 {
 			return
 		}

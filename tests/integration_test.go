@@ -1,7 +1,9 @@
 package tests
 
 import (
+	"encoding/json"
 	"net"
+	"net/http"
 	"os"
 	"path/filepath"
 	"testing"
@@ -74,6 +76,257 @@ func TestDurableFetchAndReplay(t *testing.T) {
 	}
 	if len(records) != 1 || records[0].Offset != 1 || string(records[0].Data) != "second" {
 		t.Fatalf("expected redelivery of second record, got %#v", records)
+	}
+}
+
+func TestLatestFetchReceivesMessagesPublishedAfterSubscribe(t *testing.T) {
+	address, closeBroker := startBroker(t)
+	defer closeBroker()
+	consumer, err := client.Dial(address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+	subscription, err := consumer.Subscribe(1, 0, "tail", protocol.Latest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := consumer.Fetch(subscription, 10, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 0 {
+		t.Fatalf("expected no records before publish, got %#v", records)
+	}
+	producer, err := client.Dial(address, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+	if _, err := producer.Publish(1, 0, []byte("streamed")); err != nil {
+		t.Fatal(err)
+	}
+	records, err = consumer.Fetch(subscription, 10, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || records[0].Offset != 0 || string(records[0].Data) != "streamed" {
+		t.Fatalf("expected streamed record, got %#v", records)
+	}
+}
+
+func TestConsumerBehindRetentionReturnsError(t *testing.T) {
+	dataDir := t.TempDir()
+	instance, err := broker.New(broker.Config{
+		DataDir:        dataDir,
+		SegmentBytes:   1024,
+		IndexEvery:     1,
+		SyncInterval:   time.Millisecond,
+		RetentionAge:   time.Millisecond,
+		RetentionBytes: 1024,
+		MaxConnections: 16,
+		Topics:         []broker.TopicConfig{{ID: 1, Name: "events", Partitions: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = instance.Serve(listener) }()
+	defer func() {
+		listener.Close()
+		instance.Close()
+	}()
+
+	producer, err := client.Dial(listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer producer.Close()
+
+	payload := make([]byte, 200)
+	for i := range payload {
+		payload[i] = 'a'
+	}
+
+	// Publish initial message and have consumer ACK offset 0
+	if _, err := producer.Publish(1, 0, payload); err != nil {
+		t.Fatal(err)
+	}
+
+	consumer, err := client.Dial(listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+
+	sub, err := consumer.Subscribe(1, 0, "lagging_consumer", protocol.Earliest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := consumer.Fetch(sub, 10, 1024)
+	if err != nil || len(records) == 0 {
+		t.Fatalf("expected initial record, got records=%#v err=%v", records, err)
+	}
+	if err := consumer.Ack(sub, records[0].Offset); err != nil {
+		t.Fatal(err)
+	}
+
+	// Publish enough data to force multiple segment rolls and retention pruning of early offsets
+	for i := 0; i < 25; i++ {
+		if _, err := producer.Publish(1, 0, payload); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Fetching next offset for consumer whose committed position was pruned by retention should fail
+	_, err = consumer.Fetch(sub, 10, 1024)
+	if err == nil {
+		t.Fatal("expected error when consumer offset is no longer retained")
+	}
+}
+
+func TestGracefulShutdownFlushesPendingSync(t *testing.T) {
+	dataDir := t.TempDir()
+	config := broker.Config{
+		DataDir:        dataDir,
+		SegmentBytes:   1024,
+		IndexEvery:     1,
+		SyncInterval:   30 * time.Second, // Long sync interval; shutdown must trigger flush
+		MaxConnections: 16,
+		Topics:         []broker.TopicConfig{{ID: 1, Name: "events", Partitions: 1}},
+	}
+
+	instance, err := broker.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	listener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = instance.Serve(listener) }()
+
+	producer, err := client.Dial(listener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	publishErr := make(chan error, 1)
+	go func() {
+		_, err := producer.Publish(1, 0, []byte("unflushed_data"))
+		publishErr <- err
+	}()
+
+	// Give publish request time to enter partition pending queue
+	time.Sleep(20 * time.Millisecond)
+
+	// Shutdown broker, triggering partition flush before exit
+	listener.Close()
+	if err := instance.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := <-publishErr; err != nil {
+		t.Fatalf("expected publish to succeed during graceful shutdown flush, got %v", err)
+	}
+	producer.Close()
+
+	// Reopen broker and verify persisted data
+	reopened, err := broker.New(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	reopenedListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = reopened.Serve(reopenedListener) }()
+	defer func() {
+		reopenedListener.Close()
+		reopened.Close()
+	}()
+
+	consumer, err := client.Dial(reopenedListener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer consumer.Close()
+
+	sub, err := consumer.Subscribe(1, 0, "verifier", protocol.Earliest)
+	if err != nil {
+		t.Fatal(err)
+	}
+	records, err := consumer.Fetch(sub, 10, 1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(records) != 1 || string(records[0].Data) != "unflushed_data" {
+		t.Fatalf("expected unflushed_data after restart, got %#v", records)
+	}
+}
+
+func TestBrokerMetricsEndpoint(t *testing.T) {
+	dataDir := t.TempDir()
+	instance, err := broker.New(broker.Config{
+		DataDir:        dataDir,
+		SegmentBytes:   1024,
+		IndexEvery:     1,
+		SyncInterval:   time.Millisecond,
+		MaxConnections: 16,
+		Topics:         []broker.TopicConfig{{ID: 1, Name: "events", Partitions: 1}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	tcpListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	go func() { _ = instance.Serve(tcpListener) }()
+	defer func() {
+		tcpListener.Close()
+		instance.Close()
+	}()
+
+	metricsListener, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer metricsListener.Close()
+	httpServer := &http.Server{Handler: instance.MetricsHandler()}
+	go func() { _ = httpServer.Serve(metricsListener) }()
+	defer httpServer.Close()
+
+	// Publish and consume message to update counters
+	producer, err := client.Dial(tcpListener.Addr().String(), 5*time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := producer.Publish(1, 0, []byte("metric_payload")); err != nil {
+		t.Fatal(err)
+	}
+	producer.Close()
+
+	resp, err := http.Get("http://" + metricsListener.Addr().String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected status 200, got %d", resp.StatusCode)
+	}
+
+	var stats broker.StatsSnapshot
+	if err := json.NewDecoder(resp.Body).Decode(&stats); err != nil {
+		t.Fatal(err)
+	}
+
+	if stats.TotalPublished != 1 || stats.TotalBytesPublished != uint64(len("metric_payload")) {
+		t.Fatalf("unexpected stats: %#v", stats)
 	}
 }
 
