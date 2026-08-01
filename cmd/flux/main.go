@@ -33,7 +33,7 @@ func publish(args []string) {
 	topic := flags.Uint("topic", 1, "topic ID")
 	partition := flags.Uint("partition", 0, "partition ID")
 	data := flags.String("data", "", "message data")
-	flags.Parse(args)
+	_ = flags.Parse(args)
 	connection, err := client.Dial(*address, 5*time.Second)
 	if err != nil {
 		log.Fatal(err)
@@ -55,7 +55,7 @@ func consume(args []string) {
 	start := flags.String("start", "earliest", "earliest or latest")
 	follow := flags.Bool("follow", false, "continuously fetch new messages")
 	poll := flags.Duration("poll", 500*time.Millisecond, "delay between empty fetches when following")
-	flags.Parse(args)
+	_ = flags.Parse(args)
 	position := protocol.Earliest
 	if *start == "latest" {
 		position = protocol.Latest
