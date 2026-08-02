@@ -193,20 +193,44 @@ func (b *Broker) serveConnection(connection net.Conn) {
 func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.ConsumerKey]protocol.Start, readOffsets map[storage.ConsumerKey]uint64, delivered map[storage.ConsumerKey]uint64) protocol.Frame {
 	switch frame.Type {
 	case protocol.Publish:
-		partitionID, data, err := protocol.DecodePublish(frame.Payload)
-		if err != nil {
-			return failure(frame.TopicID, err)
-		}
-		if len(data) > protocol.MaxFrameSize/2 {
-			return failure(frame.TopicID, errors.New("message exceeds maximum fetchable size"))
-		}
-		partition, err := b.partition(frame.TopicID, partitionID)
-		if err != nil {
-			return failure(frame.TopicID, err)
-		}
-		offset, err := partition.Publish(data)
-		if err != nil {
-			return failure(frame.TopicID, err)
+		var partitionID uint16
+		var data []byte
+		var offset uint64
+		var err error
+		if frame.Flags&protocol.FlagIdempotent != 0 {
+			var producerID string
+			var seqNum uint64
+			partitionID, producerID, seqNum, data, err = protocol.DecodePublishIdempotent(frame.Payload)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			if len(data) > protocol.MaxFrameSize/2 {
+				return failure(frame.TopicID, errors.New("message exceeds maximum fetchable size"))
+			}
+			partition, err := b.partition(frame.TopicID, partitionID)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			offset, err = partition.PublishIdempotent(producerID, seqNum, data)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+		} else {
+			partitionID, data, err = protocol.DecodePublish(frame.Payload)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			if len(data) > protocol.MaxFrameSize/2 {
+				return failure(frame.TopicID, errors.New("message exceeds maximum fetchable size"))
+			}
+			partition, err := b.partition(frame.TopicID, partitionID)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			offset, err = partition.Publish(data)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
 		}
 		atomic.AddUint64(&b.totalPublished, 1)
 		atomic.AddUint64(&b.totalBytesPublished, uint64(len(data)))

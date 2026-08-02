@@ -8,9 +8,12 @@ import (
 )
 
 type publishRequest struct {
-	data   []byte
-	result chan publishResult
-	offset uint64
+	producerID string
+	seqNum     uint64
+	idempotent bool
+	data       []byte
+	result     chan publishResult
+	offset     uint64
 }
 
 type publishResult struct {
@@ -87,6 +90,17 @@ func (p *partition) Publish(data []byte) (uint64, error) {
 	return response.offset, response.err
 }
 
+func (p *partition) PublishIdempotent(producerID string, seqNum uint64, data []byte) (uint64, error) {
+	result := make(chan publishResult, 1)
+	select {
+	case p.publish <- publishRequest{producerID: producerID, seqNum: seqNum, idempotent: true, data: append([]byte(nil), data...), result: result}:
+	case <-p.done:
+		return 0, errors.New("partition is closed")
+	}
+	response := <-result
+	return response.offset, response.err
+}
+
 func (p *partition) Close() error {
 	close(p.stop)
 	<-p.done
@@ -109,6 +123,7 @@ func (p *partition) run() {
 		defer retentionTick.Stop()
 	}
 	pending := make([]publishRequest, 0, 64)
+	dedup := make(map[string]map[uint64]uint64)
 	flush := func() {
 		if p.retentionAge > 0 || p.retentionBytes > 0 {
 			_ = p.log.Retain(p.retentionAge, p.retentionBytes)
@@ -125,10 +140,24 @@ func (p *partition) run() {
 	for {
 		select {
 		case request := <-p.publish:
+			if request.idempotent {
+				if producerMap, ok := dedup[request.producerID]; ok {
+					if existingOffset, found := producerMap[request.seqNum]; found {
+						request.result <- publishResult{offset: existingOffset, err: nil}
+						continue
+					}
+				}
+			}
 			offset, err := p.log.Append(request.data)
 			if err != nil {
 				request.result <- publishResult{err: err}
 				continue
+			}
+			if request.idempotent {
+				if dedup[request.producerID] == nil {
+					dedup[request.producerID] = make(map[uint64]uint64)
+				}
+				dedup[request.producerID][request.seqNum] = offset
 			}
 			request.offset = offset
 			pending = append(pending, request)
