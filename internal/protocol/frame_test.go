@@ -61,3 +61,17 @@ func TestCommittedPayloadRoundTrip(t *testing.T) {
 		t.Fatalf("unexpected committed offset decode: exists=%v offset=%d err=%v", exists, offset, err)
 	}
 }
+
+func TestPublishIdempotentPayloadRoundTrip(t *testing.T) {
+	payload, err := PublishIdempotentPayload(1, "producer-a", 101, []byte("data-123"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	part, producerID, seqNum, data, err := DecodePublishIdempotent(payload)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if part != 1 || producerID != "producer-a" || seqNum != 101 || string(data) != "data-123" {
+		t.Fatalf("unexpected idempotent decode: part=%d producerID=%s seqNum=%d data=%s", part, producerID, seqNum, data)
+	}
+}

@@ -37,13 +37,21 @@ func publish(args []string) {
 	topic := flags.Uint("topic", 1, "topic ID")
 	partition := flags.Uint("partition", 0, "partition ID")
 	data := flags.String("data", "", "message data")
+	producerID := flags.String("producer", "", "optional producer ID for idempotent publish")
+	seqNum := flags.Uint64("seq", 0, "optional sequence number for idempotent publish")
 	_ = flags.Parse(args)
 	connection, err := client.Dial(*address, 5*time.Second)
 	if err != nil {
 		log.Fatal(err)
 	}
 	defer connection.Close()
-	offset, err := connection.Publish(uint16(*topic), uint16(*partition), []byte(*data))
+
+	var offset uint64
+	if *producerID != "" {
+		offset, err = connection.PublishIdempotent(uint16(*topic), uint16(*partition), *producerID, *seqNum, []byte(*data))
+	} else {
+		offset, err = connection.Publish(uint16(*topic), uint16(*partition), []byte(*data))
+	}
 	if err != nil {
 		log.Fatal(err)
 	}

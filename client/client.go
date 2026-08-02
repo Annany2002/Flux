@@ -44,6 +44,24 @@ func (c *Client) Publish(topicID, partition uint16, data []byte) (uint64, error)
 	return protocol.DecodeOffset(response.Payload)
 }
 
+// PublishIdempotent appends data with sequence metadata to prevent duplicate appends on network retries.
+func (c *Client) PublishIdempotent(topicID, partition uint16, producerID string, seqNum uint64, data []byte) (uint64, error) {
+	payload, err := protocol.PublishIdempotentPayload(partition, producerID, seqNum, data)
+	if err != nil {
+		return 0, err
+	}
+	response, err := c.request(protocol.Frame{
+		Type:    protocol.Publish,
+		TopicID: topicID,
+		Flags:   protocol.FlagIdempotent,
+		Payload: payload,
+	}, protocol.Published)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
 // Subscribe establishes consumer state for later Fetch and Ack calls on this connection.
 func (c *Client) Subscribe(topicID, partition uint16, consumer string, start protocol.Start) (Subscription, error) {
 	payload, err := protocol.SubscribePayload(partition, consumer, start)

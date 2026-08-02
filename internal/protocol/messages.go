@@ -41,6 +41,40 @@ func DecodePublish(p []byte) (uint16, []byte, error) {
 	return binary.BigEndian.Uint16(p[:2]), p[6:], nil
 }
 
+// PublishIdempotentPayload encodes partition, producer ID, sequence number, and data.
+func PublishIdempotentPayload(partition uint16, producerID string, seqNum uint64, data []byte) ([]byte, error) {
+	if len(producerID) == 0 || len(producerID) > MaxConsumerBytes {
+		return nil, errors.New("producer ID must be 1-128 bytes")
+	}
+	p := make([]byte, 16+len(producerID)+len(data))
+	binary.BigEndian.PutUint16(p[:2], partition)
+	binary.BigEndian.PutUint16(p[2:4], uint16(len(producerID)))
+	copy(p[4:4+len(producerID)], producerID)
+	binary.BigEndian.PutUint64(p[4+len(producerID):12+len(producerID)], seqNum)
+	binary.BigEndian.PutUint32(p[12+len(producerID):16+len(producerID)], uint32(len(data)))
+	copy(p[16+len(producerID):], data)
+	return p, nil
+}
+
+// DecodePublishIdempotent validates and decodes an idempotent PUBLISH payload.
+func DecodePublishIdempotent(p []byte) (uint16, string, uint64, []byte, error) {
+	if len(p) < 16 {
+		return 0, "", 0, nil, errors.New("idempotent publish payload is too short")
+	}
+	partition := binary.BigEndian.Uint16(p[:2])
+	idLen := int(binary.BigEndian.Uint16(p[2:4]))
+	if idLen == 0 || idLen > MaxConsumerBytes || len(p) < 16+idLen {
+		return 0, "", 0, nil, errors.New("invalid producer ID length")
+	}
+	producerID := string(p[4 : 4+idLen])
+	seqNum := binary.BigEndian.Uint64(p[4+idLen : 12+idLen])
+	dataLen := int(binary.BigEndian.Uint32(p[12+idLen : 16+idLen]))
+	if dataLen != len(p)-(16+idLen) {
+		return 0, "", 0, nil, errors.New("idempotent publish payload length mismatch")
+	}
+	return partition, producerID, seqNum, p[16+idLen:], nil
+}
+
 // OffsetPayload encodes an offset response payload.
 func OffsetPayload(offset uint64) []byte {
 	p := make([]byte, 8)
