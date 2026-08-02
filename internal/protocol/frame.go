@@ -14,6 +14,9 @@ const (
 	HeaderSize       = 8
 	MaxFrameSize     = 4 << 20
 	MaxConsumerBytes = 128
+
+	// FlagIdempotent indicates a PUBLISH frame carries producer sequence metadata for deduplication.
+	FlagIdempotent uint8 = 1 << 0
 )
 
 // Type identifies the operation carried by a frame.
