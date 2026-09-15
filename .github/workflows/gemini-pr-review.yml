@@ -20,8 +20,7 @@ jobs:
 
       - name: Run Gemini CLI Review
         uses: google-github-actions/run-gemini-cli@main
-        with:
-          api_key: ${{ secrets.GEMINI_API_KEY }}
         env:
+          GEMINI_API_KEY: ${{ secrets.GEMINI_API_KEY }}
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
           GEMINI_CLI_TRUST_WORKSPACE: "true"
