@@ -196,8 +196,47 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 		var partitionID uint16
 		var data []byte
 		var offset uint64
+		var count uint32 = 1
 		var err error
-		if frame.Flags&protocol.FlagIdempotent != 0 {
+		flags := frame.Flags
+		isIdempotent := flags&protocol.FlagIdempotent != 0
+		isBatch := flags&protocol.FlagBatch != 0
+
+		if isBatch && isIdempotent {
+			var producerID string
+			var seqNum uint64
+			partitionID, producerID, seqNum, count, data, err = protocol.DecodePublishBatchIdempotent(frame.Payload)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			if len(data) > protocol.MaxFrameSize/2 {
+				return failure(frame.TopicID, errors.New("message exceeds maximum fetchable size"))
+			}
+			partition, err := b.partition(frame.TopicID, partitionID)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			offset, err = partition.PublishIdempotentWithFlags(producerID, seqNum, flags, count, data)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+		} else if isBatch {
+			partitionID, count, data, err = protocol.DecodePublishBatch(frame.Payload)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			if len(data) > protocol.MaxFrameSize/2 {
+				return failure(frame.TopicID, errors.New("message exceeds maximum fetchable size"))
+			}
+			partition, err := b.partition(frame.TopicID, partitionID)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+			offset, err = partition.PublishWithFlags(flags, count, data)
+			if err != nil {
+				return failure(frame.TopicID, err)
+			}
+		} else if isIdempotent {
 			var producerID string
 			var seqNum uint64
 			partitionID, producerID, seqNum, data, err = protocol.DecodePublishIdempotent(frame.Payload)
@@ -211,7 +250,7 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 			if err != nil {
 				return failure(frame.TopicID, err)
 			}
-			offset, err = partition.PublishIdempotent(producerID, seqNum, data)
+			offset, err = partition.PublishIdempotentWithFlags(producerID, seqNum, flags, 1, data)
 			if err != nil {
 				return failure(frame.TopicID, err)
 			}
@@ -227,12 +266,12 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 			if err != nil {
 				return failure(frame.TopicID, err)
 			}
-			offset, err = partition.Publish(data)
+			offset, err = partition.PublishWithFlags(flags, 1, data)
 			if err != nil {
 				return failure(frame.TopicID, err)
 			}
 		}
-		atomic.AddUint64(&b.totalPublished, 1)
+		atomic.AddUint64(&b.totalPublished, uint64(count))
 		atomic.AddUint64(&b.totalBytesPublished, uint64(len(data)))
 		return protocol.Frame{Type: protocol.Published, TopicID: frame.TopicID, Payload: protocol.OffsetPayload(offset)}
 	case protocol.Subscribe:
@@ -299,18 +338,20 @@ func (b *Broker) handle(frame protocol.Frame, subscriptions map[storage.Consumer
 		result := make([]protocol.Record, len(records))
 		bytesFetched := 0
 		for i, record := range records {
-			result[i] = protocol.Record{Offset: record.Offset, Data: record.Data}
+			result[i] = protocol.Record{Offset: record.Offset, Flags: uint8(record.Flags), Data: record.Data}
 			bytesFetched += len(record.Data)
 		}
 		if len(result) > 0 {
-			delivered[key] = result[len(result)-1].Offset
+			lastRecord := records[len(records)-1]
+			lastOffset := lastRecord.Offset + uint64(lastRecord.Count) - 1
+			delivered[key] = lastOffset
 			if start == protocol.Latest {
-				readOffsets[key] = result[len(result)-1].Offset + 1
+				readOffsets[key] = lastOffset + 1
 			}
 		}
 		atomic.AddUint64(&b.totalFetched, uint64(len(records)))
 		atomic.AddUint64(&b.totalBytesFetched, uint64(bytesFetched))
-		return protocol.Frame{Type: protocol.Records, TopicID: frame.TopicID, Payload: protocol.RecordsPayload(result)}
+		return protocol.Frame{Type: protocol.Records, TopicID: frame.TopicID, Payload: protocol.RecordsPayload(offset, result)}
 	case protocol.Ack:
 		partitionID, consumer, offset, err := protocol.DecodeAck(frame.Payload)
 		if err != nil {
