@@ -2,10 +2,14 @@ package client
 
 import (
 	"bufio"
+	"errors"
 	"fmt"
+	"math"
 	"net"
 	"sync"
 	"time"
+
+	"github.com/golang/snappy"
 
 	"github.com/Annany2002/flux/internal/protocol"
 )
@@ -44,6 +48,66 @@ func (c *Client) Publish(topicID, partition uint16, data []byte) (uint64, error)
 	return protocol.DecodeOffset(response.Payload)
 }
 
+// PublishCompressed compresses data using Snappy and appends it to a partition.
+func (c *Client) PublishCompressed(topicID, partition uint16, data []byte) (uint64, error) {
+	compressed := snappy.Encode(nil, data)
+	response, err := c.request(protocol.Frame{
+		Type:    protocol.Publish,
+		Flags:   protocol.FlagCompressed,
+		TopicID: topicID,
+		Payload: protocol.PublishPayload(partition, compressed),
+	}, protocol.Published)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
+// PublishBatch encodes multiple messages into a batch and appends them to a partition.
+func (c *Client) PublishBatch(topicID, partition uint16, messages [][]byte) (uint64, error) {
+	if len(messages) == 0 || len(messages) > math.MaxUint16 {
+		return 0, errors.New("batch count must be between 1 and 65535")
+	}
+	batchData, err := protocol.EncodeBatch(messages)
+	if err != nil {
+		return 0, err
+	}
+	payload := protocol.PublishBatchPayload(partition, uint32(len(messages)), batchData)
+	response, err := c.request(protocol.Frame{
+		Type:    protocol.Publish,
+		Flags:   protocol.FlagBatch,
+		TopicID: topicID,
+		Payload: payload,
+	}, protocol.Published)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
+// PublishBatchCompressed encodes multiple messages, compresses the batch with Snappy, and appends them to a partition.
+func (c *Client) PublishBatchCompressed(topicID, partition uint16, messages [][]byte) (uint64, error) {
+	if len(messages) == 0 || len(messages) > math.MaxUint16 {
+		return 0, errors.New("batch count must be between 1 and 65535")
+	}
+	batchData, err := protocol.EncodeBatch(messages)
+	if err != nil {
+		return 0, err
+	}
+	compressed := snappy.Encode(nil, batchData)
+	payload := protocol.PublishBatchPayload(partition, uint32(len(messages)), compressed)
+	response, err := c.request(protocol.Frame{
+		Type:    protocol.Publish,
+		Flags:   protocol.FlagBatch | protocol.FlagCompressed,
+		TopicID: topicID,
+		Payload: payload,
+	}, protocol.Published)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
 // PublishIdempotent appends data with sequence metadata to prevent duplicate appends on network retries.
 func (c *Client) PublishIdempotent(topicID, partition uint16, producerID string, seqNum uint64, data []byte) (uint64, error) {
 	payload, err := protocol.PublishIdempotentPayload(partition, producerID, seqNum, data)
@@ -54,6 +118,76 @@ func (c *Client) PublishIdempotent(topicID, partition uint16, producerID string,
 		Type:    protocol.Publish,
 		TopicID: topicID,
 		Flags:   protocol.FlagIdempotent,
+		Payload: payload,
+	}, protocol.Published)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
+// PublishIdempotentCompressed appends Snappy-compressed data with sequence metadata to prevent duplicate appends.
+func (c *Client) PublishIdempotentCompressed(topicID, partition uint16, producerID string, seqNum uint64, data []byte) (uint64, error) {
+	compressed := snappy.Encode(nil, data)
+	payload, err := protocol.PublishIdempotentPayload(partition, producerID, seqNum, compressed)
+	if err != nil {
+		return 0, err
+	}
+	response, err := c.request(protocol.Frame{
+		Type:    protocol.Publish,
+		TopicID: topicID,
+		Flags:   protocol.FlagIdempotent | protocol.FlagCompressed,
+		Payload: payload,
+	}, protocol.Published)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
+// PublishBatchIdempotent appends a batch of messages with sequence metadata to prevent duplicate appends.
+func (c *Client) PublishBatchIdempotent(topicID, partition uint16, producerID string, seqNum uint64, messages [][]byte) (uint64, error) {
+	if len(messages) == 0 || len(messages) > math.MaxUint16 {
+		return 0, errors.New("batch count must be between 1 and 65535")
+	}
+	batchData, err := protocol.EncodeBatch(messages)
+	if err != nil {
+		return 0, err
+	}
+	payload, err := protocol.PublishBatchIdempotentPayload(partition, producerID, seqNum, uint32(len(messages)), batchData)
+	if err != nil {
+		return 0, err
+	}
+	response, err := c.request(protocol.Frame{
+		Type:    protocol.Publish,
+		TopicID: topicID,
+		Flags:   protocol.FlagBatch | protocol.FlagIdempotent,
+		Payload: payload,
+	}, protocol.Published)
+	if err != nil {
+		return 0, err
+	}
+	return protocol.DecodeOffset(response.Payload)
+}
+
+// PublishBatchIdempotentCompressed encodes and compresses a batch with sequence metadata to prevent duplicate appends.
+func (c *Client) PublishBatchIdempotentCompressed(topicID, partition uint16, producerID string, seqNum uint64, messages [][]byte) (uint64, error) {
+	if len(messages) == 0 || len(messages) > math.MaxUint16 {
+		return 0, errors.New("batch count must be between 1 and 65535")
+	}
+	batchData, err := protocol.EncodeBatch(messages)
+	if err != nil {
+		return 0, err
+	}
+	compressed := snappy.Encode(nil, batchData)
+	payload, err := protocol.PublishBatchIdempotentPayload(partition, producerID, seqNum, uint32(len(messages)), compressed)
+	if err != nil {
+		return 0, err
+	}
+	response, err := c.request(protocol.Frame{
+		Type:    protocol.Publish,
+		TopicID: topicID,
+		Flags:   protocol.FlagBatch | protocol.FlagIdempotent | protocol.FlagCompressed,
 		Payload: payload,
 	}, protocol.Published)
 	if err != nil {
@@ -80,6 +214,7 @@ func (c *Client) Subscribe(topicID, partition uint16, consumer string, start pro
 }
 
 // Fetch returns the next uncommitted records, bounded by record count and payload bytes.
+// Batches are transparently unbatched and compressed records decompressed.
 func (c *Client) Fetch(subscription Subscription, maxRecords uint16, maxBytes uint32) ([]protocol.Record, error) {
 	payload, err := protocol.FetchPayload(subscription.Partition, subscription.Consumer, maxRecords, maxBytes)
 	if err != nil {
@@ -89,7 +224,47 @@ func (c *Client) Fetch(subscription Subscription, maxRecords uint16, maxBytes ui
 	if err != nil {
 		return nil, err
 	}
-	return protocol.DecodeRecords(response.Payload)
+	fromOffset, rawRecords, err := protocol.DecodeRecords(response.Payload)
+	if err != nil {
+		return nil, err
+	}
+	var records []protocol.Record
+	for _, record := range rawRecords {
+		data := record.Data
+		if record.Flags&protocol.FlagCompressed != 0 {
+			decompressed, err := snappy.Decode(nil, data)
+			if err != nil {
+				return nil, fmt.Errorf("decompress record at offset %d: %w", record.Offset, err)
+			}
+			data = decompressed
+		}
+		if record.Flags&protocol.FlagBatch != 0 {
+			messages, err := protocol.DecodeBatch(data)
+			if err != nil {
+				return nil, fmt.Errorf("decode batch at offset %d: %w", record.Offset, err)
+			}
+			for i, msg := range messages {
+				recOffset := record.Offset + uint64(i)
+				if recOffset < fromOffset {
+					continue
+				}
+				records = append(records, protocol.Record{
+					Offset: recOffset,
+					Flags:  0,
+					Data:   msg,
+				})
+			}
+		} else {
+			if record.Offset >= fromOffset {
+				records = append(records, protocol.Record{
+					Offset: record.Offset,
+					Flags:  0,
+					Data:   data,
+				})
+			}
+		}
+	}
+	return records, nil
 }
 
 // Ack durably commits all records through offset for the subscription.
