@@ -11,6 +11,8 @@ type publishRequest struct {
 	producerID string
 	seqNum     uint64
 	idempotent bool
+	flags      uint8
+	count      uint32
 	data       []byte
 	result     chan publishResult
 	offset     uint64
@@ -80,9 +82,16 @@ func (p *partition) Bounds() (uint64, uint64, error) {
 }
 
 func (p *partition) Publish(data []byte) (uint64, error) {
+	return p.PublishWithFlags(0, 1, data)
+}
+
+func (p *partition) PublishWithFlags(flags uint8, count uint32, data []byte) (uint64, error) {
+	if count == 0 {
+		count = 1
+	}
 	result := make(chan publishResult, 1)
 	select {
-	case p.publish <- publishRequest{data: append([]byte(nil), data...), result: result}:
+	case p.publish <- publishRequest{flags: flags, count: count, data: append([]byte(nil), data...), result: result}:
 	case <-p.done:
 		return 0, errors.New("partition is closed")
 	}
@@ -91,9 +100,16 @@ func (p *partition) Publish(data []byte) (uint64, error) {
 }
 
 func (p *partition) PublishIdempotent(producerID string, seqNum uint64, data []byte) (uint64, error) {
+	return p.PublishIdempotentWithFlags(producerID, seqNum, 0, 1, data)
+}
+
+func (p *partition) PublishIdempotentWithFlags(producerID string, seqNum uint64, flags uint8, count uint32, data []byte) (uint64, error) {
+	if count == 0 {
+		count = 1
+	}
 	result := make(chan publishResult, 1)
 	select {
-	case p.publish <- publishRequest{producerID: producerID, seqNum: seqNum, idempotent: true, data: append([]byte(nil), data...), result: result}:
+	case p.publish <- publishRequest{producerID: producerID, seqNum: seqNum, idempotent: true, flags: flags, count: count, data: append([]byte(nil), data...), result: result}:
 	case <-p.done:
 		return 0, errors.New("partition is closed")
 	}
@@ -148,7 +164,11 @@ func (p *partition) run() {
 					}
 				}
 			}
-			offset, err := p.log.Append(request.data)
+			count := request.count
+			if count == 0 {
+				count = 1
+			}
+			offset, err := p.log.AppendBatch(request.data, uint16(request.flags), uint16(count))
 			if err != nil {
 				request.result <- publishResult{err: err}
 				continue

@@ -14,8 +14,8 @@ import (
 	"time"
 )
 
-// recordHeaderSize covers the persisted payload length and absolute partition offset.
-const recordHeaderSize = 12
+// recordHeaderSize covers the persisted payload length, absolute partition offset, count, and flags.
+const recordHeaderSize = 16
 
 // ErrOffsetUnavailable reports that retention removed the requested record.
 var ErrOffsetUnavailable = errors.New("requested offset is no longer retained")
@@ -29,6 +29,8 @@ type LogConfig struct {
 // Record is one persisted partition entry.
 type Record struct {
 	Offset uint64
+	Flags  uint16
+	Count  uint16
 	Data   []byte
 }
 
@@ -104,8 +106,16 @@ func OpenPartitionLog(dir string, config LogConfig) (*PartitionLog, error) {
 
 // Append writes one record and returns its assigned offset. Call Sync before acknowledging it.
 func (l *PartitionLog) Append(data []byte) (uint64, error) {
+	return l.AppendBatch(data, 0, 1)
+}
+
+// AppendBatch writes a record (single or batch) with explicit flags and record count, returning its base offset.
+func (l *PartitionLog) AppendBatch(data []byte, flags uint16, count uint16) (uint64, error) {
 	if len(data) == 0 {
 		return 0, errors.New("empty messages are not supported")
+	}
+	if count == 0 {
+		return 0, errors.New("batch count must be greater than zero")
 	}
 	recordSize := int64(recordHeaderSize + len(data))
 	if recordSize > l.config.SegmentBytes {
@@ -124,7 +134,9 @@ func (l *PartitionLog) Append(data []byte) (uint64, error) {
 	position := l.active.size
 	var header [recordHeaderSize]byte
 	binary.BigEndian.PutUint32(header[:4], uint32(len(data)))
-	binary.BigEndian.PutUint64(header[4:], offset)
+	binary.BigEndian.PutUint64(header[4:12], offset)
+	binary.BigEndian.PutUint16(header[12:14], count)
+	binary.BigEndian.PutUint16(header[14:16], flags)
 	if _, err := l.active.file.Write(header[:]); err != nil {
 		return 0, err
 	}
@@ -132,8 +144,8 @@ func (l *PartitionLog) Append(data []byte) (uint64, error) {
 		return 0, err
 	}
 	l.active.size += recordSize
-	l.active.last = offset
-	l.nextOffset++
+	l.active.last = offset + uint64(count) - 1
+	l.nextOffset += uint64(count)
 	if offset%l.config.IndexEvery == 0 {
 		var entry [16]byte
 		binary.BigEndian.PutUint64(entry[:8], offset)
@@ -200,27 +212,25 @@ func (l *PartitionLog) readSegment(seg *segment, offset uint64, maxRecords, maxB
 	records := make([]Record, 0, maxRecords)
 	used := 0
 	for len(records) < maxRecords {
-		var sizeBuf [4]byte
-		if _, err := io.ReadFull(reader, sizeBuf[:]); err != nil {
+		var header [recordHeaderSize]byte
+		if _, err := io.ReadFull(reader, header[:]); err != nil {
 			break
 		}
-		size := binary.BigEndian.Uint32(sizeBuf[:])
-		var offsetBuf [8]byte
-		if _, err := io.ReadFull(reader, offsetBuf[:]); err != nil {
-			return nil, err
-		}
+		size := binary.BigEndian.Uint32(header[:4])
+		recordOffset := binary.BigEndian.Uint64(header[4:12])
+		count := binary.BigEndian.Uint16(header[12:14])
+		flags := binary.BigEndian.Uint16(header[14:16])
 		data := make([]byte, size)
 		if _, err := io.ReadFull(reader, data); err != nil {
 			return nil, err
 		}
-		recordOffset := binary.BigEndian.Uint64(offsetBuf[:])
-		if recordOffset < offset {
+		if recordOffset+uint64(count) <= offset {
 			continue
 		}
 		if used+len(data) > maxBytes && len(records) > 0 {
 			break
 		}
-		records = append(records, Record{Offset: recordOffset, Data: data})
+		records = append(records, Record{Offset: recordOffset, Flags: flags, Count: count, Data: data})
 		used += len(data)
 	}
 	return records, nil
@@ -397,8 +407,9 @@ func scanSegment(file *os.File, base, indexEvery uint64) (int64, uint64, uint64,
 			return 0, 0, 0, nil, err
 		}
 		size := binary.BigEndian.Uint32(header[:4])
-		offset := binary.BigEndian.Uint64(header[4:])
-		if size == 0 || offset != next {
+		offset := binary.BigEndian.Uint64(header[4:12])
+		count := binary.BigEndian.Uint16(header[12:14])
+		if size == 0 || count == 0 || offset != next {
 			return position, last, next, entries, nil
 		}
 		if _, err := io.CopyN(io.Discard, reader, int64(size)); err != nil {
@@ -414,8 +425,8 @@ func scanSegment(file *os.File, base, indexEvery uint64) (int64, uint64, uint64,
 			entries = append(entries, entry)
 		}
 		position += recordHeaderSize + int64(size)
-		last = offset
-		next++
+		last = offset + uint64(count) - 1
+		next = offset + uint64(count)
 	}
 }
 

@@ -17,6 +17,10 @@ const (
 
 	// FlagIdempotent indicates a PUBLISH frame carries producer sequence metadata for deduplication.
 	FlagIdempotent uint8 = 1 << 0
+	// FlagCompressed indicates a payload or record is Snappy-compressed.
+	FlagCompressed uint8 = 1 << 1
+	// FlagBatch indicates a payload represents a batch of records.
+	FlagBatch uint8 = 1 << 2
 )
 
 // Type identifies the operation carried by a frame.

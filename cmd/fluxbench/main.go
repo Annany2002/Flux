@@ -18,11 +18,17 @@ func main() {
 	messages := flag.Int("messages", 10000, "messages to publish")
 	concurrency := flag.Int("concurrency", 1, "publisher connections")
 	payloadBytes := flag.Int("payload-bytes", 256, "payload size")
+	compress := flag.Bool("compress", false, "compress payload with Snappy")
+	batchSize := flag.Int("batch-size", 1, "messages per batch")
 	flag.Parse()
-	if *messages <= 0 || *concurrency <= 0 || *payloadBytes <= 0 {
-		log.Fatal("messages, concurrency, and payload-bytes must be positive")
+	if *messages <= 0 || *concurrency <= 0 || *payloadBytes <= 0 || *batchSize <= 0 {
+		log.Fatal("messages, concurrency, payload-bytes, and batch-size must be positive")
 	}
 	payload := make([]byte, *payloadBytes)
+	batch := make([][]byte, *batchSize)
+	for i := range batch {
+		batch[i] = payload
+	}
 	latencies := make([]time.Duration, 0, *messages)
 	var mu sync.Mutex
 	var wait sync.WaitGroup
@@ -38,13 +44,34 @@ func main() {
 			}
 			defer connection.Close()
 			local := make([]time.Duration, 0, *messages / *concurrency)
-			for index := worker; index < *messages; index += *concurrency {
+			for index := worker; index < *messages; index += *concurrency * *batchSize {
+				currBatchSize := *batchSize
+				if index+currBatchSize > *messages {
+					currBatchSize = *messages - index
+				}
 				before := time.Now()
-				if _, err := connection.Publish(uint16(*topic), uint16(*partition), payload); err != nil {
+				if currBatchSize > 1 {
+					subBatch := batch[:currBatchSize]
+					if *compress {
+						_, err = connection.PublishBatchCompressed(uint16(*topic), uint16(*partition), subBatch)
+					} else {
+						_, err = connection.PublishBatch(uint16(*topic), uint16(*partition), subBatch)
+					}
+				} else {
+					if *compress {
+						_, err = connection.PublishCompressed(uint16(*topic), uint16(*partition), payload)
+					} else {
+						_, err = connection.Publish(uint16(*topic), uint16(*partition), payload)
+					}
+				}
+				if err != nil {
 					log.Printf("worker=%d publish_error=%q", worker, err)
 					return
 				}
-				local = append(local, time.Since(before))
+				elapsedItem := time.Since(before)
+				for range currBatchSize {
+					local = append(local, elapsedItem)
+				}
 			}
 			mu.Lock()
 			latencies = append(latencies, local...)

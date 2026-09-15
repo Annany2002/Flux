@@ -39,6 +39,7 @@ func publish(args []string) {
 	data := flags.String("data", "", "message data")
 	producerID := flags.String("producer", "", "optional producer ID for idempotent publish")
 	seqNum := flags.Uint64("seq", 0, "optional sequence number for idempotent publish")
+	compress := flags.Bool("compress", false, "compress payload with Snappy")
 	_ = flags.Parse(args)
 	connection, err := client.Dial(*address, 5*time.Second)
 	if err != nil {
@@ -48,9 +49,17 @@ func publish(args []string) {
 
 	var offset uint64
 	if *producerID != "" {
-		offset, err = connection.PublishIdempotent(uint16(*topic), uint16(*partition), *producerID, *seqNum, []byte(*data))
+		if *compress {
+			offset, err = connection.PublishIdempotentCompressed(uint16(*topic), uint16(*partition), *producerID, *seqNum, []byte(*data))
+		} else {
+			offset, err = connection.PublishIdempotent(uint16(*topic), uint16(*partition), *producerID, *seqNum, []byte(*data))
+		}
 	} else {
-		offset, err = connection.Publish(uint16(*topic), uint16(*partition), []byte(*data))
+		if *compress {
+			offset, err = connection.PublishCompressed(uint16(*topic), uint16(*partition), []byte(*data))
+		} else {
+			offset, err = connection.Publish(uint16(*topic), uint16(*partition), []byte(*data))
+		}
 	}
 	if err != nil {
 		log.Fatal(err)
