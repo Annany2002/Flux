@@ -1,7 +1,9 @@
 package tests
 
 import (
+	"bytes"
 	"encoding/json"
+	"fmt"
 	"net"
 	"net/http"
 	"os"
@@ -549,6 +551,360 @@ func TestIdempotentPublishDeduplication(t *testing.T) {
 	if string(records[0].Data) != "first_message" || string(records[1].Data) != "second_message" || string(records[2].Data) != "prod2_first_message" {
 		t.Fatalf("unexpected record sequence: %#v", records)
 	}
+}
+
+func TestEndToEndBatchCompression(t *testing.T) {
+	// 1. Single record compression & transparent decompression
+	t.Run("SingleRecordCompression", func(t *testing.T) {
+		address, cleanup := startBroker(t)
+		defer cleanup()
+		c, err := client.Dial(address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		data := []byte("hello-compressed-world-with-snappy")
+		offset, err := c.PublishCompressed(1, 0, data)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if offset != 0 {
+			t.Fatalf("expected offset 0, got %d", offset)
+		}
+
+		sub, err := c.Subscribe(1, 0, "c1", protocol.Earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, err := c.Fetch(sub, 10, 1024)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 1 {
+			t.Fatalf("expected 1 record, got %d", len(records))
+		}
+		if !bytes.Equal(records[0].Data, data) {
+			t.Fatalf("data mismatch: got %s, want %s", records[0].Data, data)
+		}
+	})
+
+	// 2. Batch compression: 50 messages, sequential offsets, unbatched fetch
+	t.Run("BatchCompression50Messages", func(t *testing.T) {
+		address, cleanup := startBroker(t)
+		defer cleanup()
+		c, err := client.Dial(address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		messages := make([][]byte, 50)
+		for i := range 50 {
+			messages[i] = []byte(fmt.Sprintf(`{"event_id":%d,"action":"login","service":"auth"}`, i))
+		}
+
+		baseOffset, err := c.PublishBatchCompressed(1, 0, messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if baseOffset != 0 {
+			t.Fatalf("expected baseOffset 0, got %d", baseOffset)
+		}
+
+		sub, err := c.Subscribe(1, 0, "batch-consumer", protocol.Earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, err := c.Fetch(sub, 100, 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 50 {
+			t.Fatalf("expected 50 unbatched records, got %d", len(records))
+		}
+		for i := range 50 {
+			if records[i].Offset != uint64(i) {
+				t.Fatalf("record %d offset mismatch: got %d, want %d", i, records[i].Offset, i)
+			}
+			if !bytes.Equal(records[i].Data, messages[i]) {
+				t.Fatalf("record %d data mismatch: got %s, want %s", i, records[i].Data, messages[i])
+			}
+		}
+	})
+
+	// 3. Mixed partition invariant: uncompressed single, compressed single, uncompressed batch, compressed batch
+	t.Run("MixedPartitionSequence", func(t *testing.T) {
+		address, cleanup := startBroker(t)
+		defer cleanup()
+		c, err := client.Dial(address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		// 1 uncompressed single -> offset 0
+		off0, err := c.Publish(1, 0, []byte("single-uncompressed"))
+		if err != nil || off0 != 0 {
+			t.Fatalf("off0: %d, err: %v", off0, err)
+		}
+		// 1 compressed single -> offset 1
+		off1, err := c.PublishCompressed(1, 0, []byte("single-compressed"))
+		if err != nil || off1 != 1 {
+			t.Fatalf("off1: %d, err: %v", off1, err)
+		}
+		// 3 uncompressed batch -> offsets 2, 3, 4
+		uncompressedBatch := [][]byte{[]byte("b-uncomp-1"), []byte("b-uncomp-2"), []byte("b-uncomp-3")}
+		off2, err := c.PublishBatch(1, 0, uncompressedBatch)
+		if err != nil || off2 != 2 {
+			t.Fatalf("off2: %d, err: %v", off2, err)
+		}
+		// 4 compressed batch -> offsets 5, 6, 7, 8
+		compressedBatch := [][]byte{[]byte("b-comp-1"), []byte("b-comp-2"), []byte("b-comp-3"), []byte("b-comp-4")}
+		off5, err := c.PublishBatchCompressed(1, 0, compressedBatch)
+		if err != nil || off5 != 5 {
+			t.Fatalf("off5: %d, err: %v", off5, err)
+		}
+
+		// Read all 9 records
+		sub, err := c.Subscribe(1, 0, "mixed-reader", protocol.Earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, err := c.Fetch(sub, 50, 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 9 {
+			t.Fatalf("expected 9 records, got %d", len(records))
+		}
+		expectedStrings := []string{
+			"single-uncompressed",
+			"single-compressed",
+			"b-uncomp-1", "b-uncomp-2", "b-uncomp-3",
+			"b-comp-1", "b-comp-2", "b-comp-3", "b-comp-4",
+		}
+		for i, expected := range expectedStrings {
+			if records[i].Offset != uint64(i) {
+				t.Fatalf("record %d offset mismatch: got %d, want %d", i, records[i].Offset, i)
+			}
+			if string(records[i].Data) != expected {
+				t.Fatalf("record %d payload mismatch: got %s, want %s", i, records[i].Data, expected)
+			}
+		}
+	})
+
+	// 4. Idempotent compressed retries: duplicate batch returns cached baseOffset
+	t.Run("IdempotentBatchCompressedRetries", func(t *testing.T) {
+		address, cleanup := startBroker(t)
+		defer cleanup()
+		c, err := client.Dial(address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		batch1 := [][]byte{[]byte("idem-1"), []byte("idem-2")}
+		base1, err := c.PublishBatchIdempotentCompressed(1, 0, "producer-A", 1, batch1)
+		if err != nil || base1 != 0 {
+			t.Fatalf("base1: %d, err: %v", base1, err)
+		}
+
+		// Retry identical seq 1
+		base1Retry, err := c.PublishBatchIdempotentCompressed(1, 0, "producer-A", 1, batch1)
+		if err != nil || base1Retry != 0 {
+			t.Fatalf("base1Retry: %d, err: %v", base1Retry, err)
+		}
+
+		// Next sequence: seq 2
+		batch2 := [][]byte{[]byte("idem-3"), []byte("idem-4"), []byte("idem-5")}
+		base2, err := c.PublishBatchIdempotentCompressed(1, 0, "producer-A", 2, batch2)
+		if err != nil || base2 != 2 {
+			t.Fatalf("base2: %d, err: %v", base2, err)
+		}
+
+		// Verify partition has exactly 5 messages (offsets 0..4)
+		sub, err := c.Subscribe(1, 0, "idem-check", protocol.Earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records, err := c.Fetch(sub, 50, 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 5 {
+			t.Fatalf("expected 5 records without duplication, got %d", len(records))
+		}
+		for i := range 5 {
+			if records[i].Offset != uint64(i) {
+				t.Fatalf("record %d offset: got %d, want %d", i, records[i].Offset, i)
+			}
+		}
+	})
+
+	// 5. Seeking inside compressed batches
+	t.Run("SeekingInsideCompressedBatch", func(t *testing.T) {
+		address, cleanup := startBroker(t)
+		defer cleanup()
+		c, err := client.Dial(address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c.Close()
+
+		messages := make([][]byte, 10)
+		for i := range 10 {
+			messages[i] = []byte(fmt.Sprintf("msg-%d", i))
+		}
+		base, err := c.PublishBatchCompressed(1, 0, messages)
+		if err != nil || base != 0 {
+			t.Fatalf("base: %d, err: %v", base, err)
+		}
+
+		sub, err := c.Subscribe(1, 0, "seeker", protocol.Earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		// Seek to offset 4 (in the middle of batch 0..9)
+		newOffset, err := c.Seek(sub, protocol.SeekOffset, 4)
+		if err != nil || newOffset != 4 {
+			t.Fatalf("seek newOffset: %d, err: %v", newOffset, err)
+		}
+
+		records, err := c.Fetch(sub, 50, 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records) != 6 {
+			t.Fatalf("expected 6 records (offsets 4..9), got %d: %#v", len(records), records)
+		}
+		if records[0].Offset != 4 || string(records[0].Data) != "msg-4" {
+			t.Fatalf("first record offset: got %d data: %s, want offset 4 msg-4", records[0].Offset, records[0].Data)
+		}
+		if records[5].Offset != 9 || string(records[5].Data) != "msg-9" {
+			t.Fatalf("last record offset: got %d data: %s, want offset 9 msg-9", records[5].Offset, records[5].Data)
+		}
+
+		// Ack offset 6, close and reconnect
+		if err := c.Ack(sub, 6); err != nil {
+			t.Fatal(err)
+		}
+		c.Close()
+
+		c2, err := client.Dial(address, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer c2.Close()
+
+		sub2, err := c2.Subscribe(1, 0, "seeker", protocol.Earliest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		records2, err := c2.Fetch(sub2, 50, 65536)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if len(records2) != 3 {
+			t.Fatalf("expected 3 records (offsets 7..9), got %d: %#v", len(records2), records2)
+		}
+		if records2[0].Offset != 7 || records2[2].Offset != 9 {
+			t.Fatalf("unexpected resumed offsets: start=%d, end=%d", records2[0].Offset, records2[2].Offset)
+		}
+	})
+
+	// 6. Compression ratio validation on disk
+	t.Run("DiskCompressionRatio", func(t *testing.T) {
+		dataDirUncompressed := filepath.Join(t.TempDir(), "uncompressed")
+		dataDirCompressed := filepath.Join(t.TempDir(), "compressed")
+
+		repetitiveJSON := []byte(`{"user_id":"usr_999999999","event_name":"page_click_action","timestamp":1700000000,"meta":{"browser":"chrome","os":"macos","ip":"192.168.1.1"}}`)
+		messages := make([][]byte, 100)
+		for i := range messages {
+			messages[i] = repetitiveJSON
+		}
+
+		// Uncompressed broker
+		inst1, err := broker.New(broker.Config{
+			DataDir:        dataDirUncompressed,
+			SegmentBytes:   1024 * 1024,
+			IndexEvery:     1,
+			SyncInterval:   time.Millisecond,
+			MaxConnections: 4,
+			Topics:         []broker.TopicConfig{{ID: 1, Name: "t1", Partitions: 1}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l1, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = inst1.Serve(l1) }()
+
+		c1, err := client.Dial(l1.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c1.PublishBatch(1, 0, messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c1.Close()
+		l1.Close()
+		inst1.Close()
+
+		// Compressed broker
+		inst2, err := broker.New(broker.Config{
+			DataDir:        dataDirCompressed,
+			SegmentBytes:   1024 * 1024,
+			IndexEvery:     1,
+			SyncInterval:   time.Millisecond,
+			MaxConnections: 4,
+			Topics:         []broker.TopicConfig{{ID: 1, Name: "t1", Partitions: 1}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		l2, err := net.Listen("tcp", "127.0.0.1:0")
+		if err != nil {
+			t.Fatal(err)
+		}
+		go func() { _ = inst2.Serve(l2) }()
+
+		c2, err := client.Dial(l2.Addr().String(), time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, err = c2.PublishBatchCompressed(1, 0, messages)
+		if err != nil {
+			t.Fatal(err)
+		}
+		c2.Close()
+		l2.Close()
+		inst2.Close()
+
+		// Check segment sizes
+		segUncompressed, err := os.Stat(filepath.Join(dataDirUncompressed, "topics", "1", "0", "00000000000000000000.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		segCompressed, err := os.Stat(filepath.Join(dataDirCompressed, "topics", "1", "0", "00000000000000000000.log"))
+		if err != nil {
+			t.Fatal(err)
+		}
+
+		uncompressedSize := segUncompressed.Size()
+		compressedSize := segCompressed.Size()
+		if compressedSize >= uncompressedSize {
+			t.Fatalf("expected compressed size (%d) < uncompressed size (%d)", compressedSize, uncompressedSize)
+		}
+		ratio := float64(uncompressedSize) / float64(compressedSize)
+		if ratio < 3.0 {
+			t.Fatalf("expected at least 3x compression for repetitive JSON, got ratio %.2fx (uncompressed=%d, compressed=%d)", ratio, uncompressedSize, compressedSize)
+		}
+	})
 }
 
 func startBroker(t *testing.T) (string, func()) {
